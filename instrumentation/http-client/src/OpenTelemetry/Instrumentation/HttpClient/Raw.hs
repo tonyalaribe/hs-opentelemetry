@@ -40,7 +40,7 @@ module OpenTelemetry.Instrumentation.HttpClient.Raw (
 ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (SomeException, catch, throwIO)
+import Control.Exception (Exception (..), SomeException (..), catch, throwIO)
 import Control.Monad (forM_, when)
 import Control.Monad.IO.Class
 import qualified Data.ByteString.Char8 as B
@@ -186,6 +186,27 @@ recordResponseMetrics hcm req startNs endNs resp = do
   counterAdd (hcmCount hcm) 1 respAttrs
 
 
+{- | Mark a span failed by a request exception. @error.type@ is low-cardinality, as semconv
+requires: the status code for a non-2xx response (with @http.response.status_code@, which
+the response path never set because the exception ends the span first), else the exception's
+constructor. The description names the host and the failure, never the rendered request and
+response with their per-request headers: those made every failure a distinct error group.
+-}
+recordHttpError :: Span -> SomeException -> IO ()
+recordHttpError s e = do
+  addAttributes s $ H.fromList $ (unkey SC.error_type, toAttribute errType) : [(unkey SC.http_response_statusCode, toAttribute code) | Just code <- [codeM]]
+  setStatus s (Error description)
+  where
+    (errType, description, codeM) = case fromException e of
+      Just (HttpExceptionRequest req (StatusCodeException resp _)) ->
+        let st = responseStatus resp
+         in (T.pack (show (statusCode st)), T.decodeUtf8 (statusMessage st) <> " from " <> T.decodeUtf8 (host req), Just (statusCode st))
+      Just (HttpExceptionRequest req content) ->
+        (T.pack (takeWhile (/= ' ') (show content)), T.decodeUtf8 (host req) <> ": " <> T.pack (show content), Nothing)
+      Just (InvalidUrlException url reason) -> ("InvalidUrlException", T.pack (url <> ": " <> reason), Nothing)
+      Nothing -> case e of SomeException inner -> (T.pack (tyConName (typeRepTyCon (typeOf inner))), T.pack (displayException inner), Nothing)
+
+
 recordErrorMetrics :: HttpClientMetrics -> Request -> Word64 -> Word64 -> SomeException -> IO ()
 recordErrorMetrics hcm req startNs endNs ex = do
   let durationSec = fromIntegral (endNs - startNs) / 1_000_000_000 :: Double
@@ -276,9 +297,7 @@ instrumentManagerSettings conf settings = do
           managerWrapException settings req action `catch` \(e :: SomeException) -> do
             ctx <- getContext
             forM_ (Ctx.lookup managedSpanKey ctx) $ \s -> do
-              let errText = T.pack (show e)
-              addAttributes s [(unkey SC.error_type, toAttribute errText)]
-              setStatus s (Error errText)
+              recordHttpError s e
               endSpan s Nothing
             forM_ (Ctx.lookup metricStartKey ctx) $ \(startNs, origReq) -> do
               endTs <- getTimestamp
@@ -374,9 +393,7 @@ tracedHttpRequest conf req action = do
         endTs <- getTimestamp
         upDownCounterAdd (hcmActive hcm) (-1) (metricRequestAttrs req)
         recordErrorMetrics hcm req (timestampNanoseconds startTs) (timestampNanoseconds endTs) e
-        let errText = T.pack (show e)
-        addAttributes s [(unkey SC.error_type, toAttribute errText)]
-        setStatus s (Error errText)
+        recordHttpError s e
         endSpan s Nothing
         detachContext tok
         throwIO e
