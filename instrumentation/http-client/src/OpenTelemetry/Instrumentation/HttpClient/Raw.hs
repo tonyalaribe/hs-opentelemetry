@@ -201,6 +201,9 @@ recordHttpError s e = do
       Just (HttpExceptionRequest req (StatusCodeException resp _)) ->
         let st = responseStatus resp
          in (T.pack (show (statusCode st)), T.decodeUtf8 (statusMessage st) <> " from " <> T.decodeUtf8 (host req), Just (statusCode st))
+      -- Its Show renders every redirect response, headers included.
+      Just (HttpExceptionRequest req (TooManyRedirects rs)) ->
+        ("TooManyRedirects", "Too many redirects (" <> T.pack (show (length rs)) <> ") from " <> T.decodeUtf8 (host req), Nothing)
       Just (HttpExceptionRequest req content) ->
         (T.pack (takeWhile (/= ' ') (show content)), T.decodeUtf8 (host req) <> ": " <> T.pack (show content), Nothing)
       Just (InvalidUrlException url reason) -> ("InvalidUrlException", T.pack (url <> ": " <> reason), Nothing)
